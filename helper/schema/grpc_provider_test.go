@@ -9859,6 +9859,105 @@ func TestApplyResourceChange_ResourceFuncs(t *testing.T) {
 	}
 }
 
+// A StateFunc must only be applied when planning. Applying it again during
+// apply turns a planned "hashed:foo" into "hashed:hashed:foo".
+func TestApplyResourceChange_StateFuncAppliedOnce(t *testing.T) {
+	t.Parallel()
+
+	fields := func() map[string]*Schema {
+		return map[string]*Schema{
+			"data": {
+				Type:     TypeString,
+				Optional: true,
+				ForceNew: true,
+				StateFunc: func(v interface{}) string {
+					return "hashed:" + v.(string)
+				},
+			},
+		}
+	}
+
+	testCases := map[string]*Resource{
+		"Schema": {
+			Schema: fields(),
+		},
+		"SchemaFunc": {
+			SchemaFunc: fields,
+		},
+	}
+
+	for name, res := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			res.CreateContext = func(_ context.Context, rd *ResourceData, _ interface{}) diag.Diagnostics {
+				rd.SetId("bar")
+				return nil
+			}
+
+			server := NewGRPCProviderServer(&Provider{
+				ResourcesMap: map[string]*Resource{
+					"test": res,
+				},
+			})
+
+			schema := res.CoreConfigSchema()
+			priorState, err := msgpack.Marshal(cty.NullVal(schema.ImpliedType()), schema.ImpliedType())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			config, err := schema.CoerceValue(cty.ObjectVal(map[string]cty.Value{
+				"id":   cty.NullVal(cty.String),
+				"data": cty.StringVal("foo"),
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			configBytes, err := msgpack.Marshal(config, schema.ImpliedType())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			planResp, err := server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+				TypeName:         "test",
+				PriorState:       &tfprotov5.DynamicValue{MsgPack: priorState},
+				ProposedNewState: &tfprotov5.DynamicValue{MsgPack: configBytes},
+				Config:           &tfprotov5.DynamicValue{MsgPack: configBytes},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			applyResp, err := server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+				TypeName:       "test",
+				PriorState:     &tfprotov5.DynamicValue{MsgPack: priorState},
+				PlannedState:   planResp.PlannedState,
+				Config:         &tfprotov5.DynamicValue{MsgPack: configBytes},
+				PlannedPrivate: planResp.PlannedPrivate,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			plannedVal, err := msgpack.Unmarshal(planResp.PlannedState.MsgPack, schema.ImpliedType())
+			if err != nil {
+				t.Fatal(err)
+			}
+			newStateVal, err := msgpack.Unmarshal(applyResp.NewState.MsgPack, schema.ImpliedType())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			planned := plannedVal.GetAttr("data").AsString()
+			applied := newStateVal.GetAttr("data").AsString()
+			if planned != "hashed:foo" || applied != planned {
+				t.Fatalf("expected data to be planned and applied as %q, got planned %q and applied %q", "hashed:foo", planned, applied)
+			}
+		})
+	}
+}
+
 func TestApplyResourceChange_bigint(t *testing.T) {
 	testCases := []struct {
 		Description  string

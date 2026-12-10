@@ -2371,6 +2371,10 @@ func stripResourceModifiers(r *Resource) *Resource {
 	*newResource = *r
 
 	newResource.CustomizeDiff = nil
+
+	// SchemaMap prefers SchemaFunc over Schema, so it is cleared for the
+	// stripped Schema below to be the one used.
+	newResource.SchemaFunc = nil
 	newResource.Schema = map[string]*Schema{}
 
 	for k, s := range r.SchemaMap() {
